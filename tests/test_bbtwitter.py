@@ -151,6 +151,57 @@ async def test_asks_again_when_fxtwitter_calls_a_post_unavailable(bbx):
     assert len(upstream.asked) == 2
 
 
+# FxTwitter's API link for a post, plain and asked in English (2026-12): {"i":"2130968629131071762"} and
+# {"i":"2130968629131071762","l":"en"}, as snowcodes.
+PLAIN_CODE = "66086667665453555261586058546153555352595359585466"
+EN_CODE = PLAIN_CODE + "686611666766041366"
+JAPANESE = {"id": "2130968629131071762", "language": "ja", "content": "ミュンヘン市<br><br><b>💬 4</b>"}
+TRANSLATED = {**JAPANESE, "content": (
+    "<b>📑 Translated from Japanese</b><br><br>City of Munich<br><br>"
+    "<blockquote><b>Original text</b><br>ミュンヘン市</blockquote><b>💬 4</b>"
+)}
+
+
+def test_reads_the_language_a_link_asks_for():
+    assert bbtwitter.asked_language(f"/api/v1/statuses/{EN_CODE}") == "en"
+    assert bbtwitter.asked_language(f"/api/v1/statuses/{PLAIN_CODE}") is None
+    assert bbtwitter.asked_language("/api/v1/statuses/999") is None  # odd length: not a snowcode
+    assert bbtwitter.asked_language("/api/v1/statuses/9999") is None  # past the alphabet
+
+
+def test_spots_a_missing_translation():
+    path = f"/api/v1/statuses/{EN_CODE}"
+    assert bbtwitter.untranslated(path, "application/json", json.dumps(JAPANESE))
+    assert not bbtwitter.untranslated(path, "application/json", json.dumps(TRANSLATED))
+    plain = f"/api/v1/statuses/{PLAIN_CODE}"
+    assert not bbtwitter.untranslated(plain, "application/json", json.dumps(JAPANESE))
+    english = {**JAPANESE, "language": "en"}
+    assert not bbtwitter.untranslated(path, "application/json", json.dumps(english))  # nothing to translate
+    no_text = {**JAPANESE, "language": "zxx"}
+    assert not bbtwitter.untranslated(path, "application/json", json.dumps(no_text))
+    assert not bbtwitter.untranslated(path, "application/json", "not json")
+
+
+async def test_asks_again_when_fxtwitter_leaves_out_the_translation(bbx):
+    upstream, client = bbx
+    path = f"/api/v1/statuses/{EN_CODE}"
+    upstream.table[path] = [(200, "application/json", json.dumps(JAPANESE), None)] * 2 + [
+        (200, "application/json", json.dumps(TRANSLATED), None)
+    ]
+    resp = await client.get(path, headers={"User-Agent": "Discordbot/2.0"})
+    assert resp.status == 200 and (await resp.json())["content"].startswith("<b>📑")
+    assert len(upstream.asked) == 3
+
+
+async def test_passes_the_post_on_untranslated_when_fxtwitter_never_translates_it(bbx):
+    upstream, client = bbx
+    path = f"/api/v1/statuses/{EN_CODE}"
+    upstream.table[path] = (200, "application/json", json.dumps(JAPANESE), None)
+    resp = await client.get(path, headers={"User-Agent": "Discordbot/2.0"})
+    assert resp.status == 200 and (await resp.json())["content"] == JAPANESE["content"]
+    assert len(upstream.asked) == bbtwitter.TRIES
+
+
 async def test_answers_502_when_fxtwitter_keeps_calling_a_post_unavailable(bbx):
     upstream, client = bbx
     upstream.table["/a/status/1"] = (200, "text/html", UNAVAILABLE, None)

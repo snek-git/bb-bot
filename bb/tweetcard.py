@@ -23,6 +23,7 @@ from PIL import Image
 
 from bb import cards, views
 from bb.cards import Cover
+from bb.links import sites
 from bb.links.model import LinkMatch
 from bb.render import BB_PURPLE
 
@@ -59,6 +60,9 @@ def set_icon(markup: str | None) -> None:
     _icon = markup
 FETCH_TIMEOUT = aiohttp.ClientTimeout(total=15)
 API_TIMEOUT = aiohttp.ClientTimeout(total=3)
+# FxTwitter leaves the translation out of about one answer in four (seen 2026-12), each fetch on its own.
+TRANSLATE_TRIES = 4
+TRANSLATE_RETRY_DELAY = 0.5
 
 
 @dataclass(frozen=True)
@@ -280,15 +284,24 @@ async def fetch(
     url = f"https://api.fxtwitter.com/{m.parts.get('user') or 'i'}/status/{m.parts['id']}"
     if lang:
         url += f"/{quote_path(lang)}"
-    try:
-        async with session.get(url, timeout=API_TIMEOUT) as resp:
-            if resp.status != 200:
-                return None
-            data = await resp.json(content_type=None)
-    except (aiohttp.ClientError, TimeoutError, ValueError):
-        return None
-    tweet = data.get("tweet") if isinstance(data, dict) else None
-    return tweet if isinstance(tweet, dict) else None
+    for attempt in range(1, TRANSLATE_TRIES + 1):
+        try:
+            async with session.get(url, timeout=API_TIMEOUT) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json(content_type=None)
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            return None
+        tweet = data.get("tweet") if isinstance(data, dict) else None
+        if not isinstance(tweet, dict):
+            return None
+        if not lang or _translation(tweet) or not sites.other_language(tweet.get("lang"), lang):
+            return tweet
+        log.info("tweet card: FxTwitter left out the %s translation of %s (try %d of %d)",
+                 lang, m.canonical_key, attempt, TRANSLATE_TRIES)
+        if attempt < TRANSLATE_TRIES:
+            await asyncio.sleep(TRANSLATE_RETRY_DELAY)
+    return tweet
 
 
 def _quote_block(quote: Quote) -> str:

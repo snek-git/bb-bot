@@ -458,6 +458,16 @@ def chain(site_id: str, down: Collection[str] = ()) -> list[Fixer]:
 
 _LANG_CODE = re.compile(r"[a-z]{2,3}(?:-[a-z]{2,4})?")
 
+# Twitter's language codes for tweets with no real text (media only, emoji, hashtags, ...).
+NO_TEXT_LANGS = frozenset({"zxx", "und", "qme", "qam", "qct", "qht", "qst"})
+
+
+def other_language(lang: str | None, target: str) -> bool:
+    """Whether a post in lang has text to translate into target: a real language, and not target's."""
+    if not lang or lang.lower() in NO_TEXT_LANGS:
+        return False
+    return lang.lower().split("-")[0] != target.lower().split("-")[0]
+
 
 def fixed_url(m: LinkMatch, fixer: Fixer, lang: str | None = None) -> str:
     """The fixer URL for this post. lang adds the translation suffix if the fixer supports it."""

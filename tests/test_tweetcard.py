@@ -227,6 +227,55 @@ def test_footer_names_bbtwitter_with_her_icon_and_the_post_time(monkeypatch):
     assert texts[-1] == tweetcard.footer(tweet)  # under the pictures, above the buttons
 
 
+class FakeApi:
+    """FxTwitter's API, answering each request with the next tweet in line, the last one repeating."""
+
+    def __init__(self, *tweets: dict) -> None:
+        self.tweets = list(tweets)
+        self.urls: list[str] = []
+
+    def get(self, url: str, timeout: object = None) -> FakeApi:
+        self.urls.append(url)
+        self.tweet = self.tweets.pop(0) if len(self.tweets) > 1 else self.tweets[0]
+        return self
+
+    status = 200
+
+    async def __aenter__(self) -> FakeApi:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    async def json(self, content_type: object = None) -> dict:
+        return {"tweet": self.tweet}
+
+
+JAPANESE = {"text": "ミュンヘン市", "lang": "ja"}
+TRANSLATED = {**JAPANESE, "translation": {"text": "City of Munich", "source_lang": "ja", "target_lang": "en"}}
+
+
+async def test_fetch_asks_again_when_fxtwitter_leaves_out_the_translation(monkeypatch):
+    monkeypatch.setattr(tweetcard, "TRANSLATE_RETRY_DELAY", 0)
+    api = FakeApi(JAPANESE, TRANSLATED)
+    assert await tweetcard.fetch(api, MATCH, "en") == TRANSLATED
+    assert api.urls == ["https://api.fxtwitter.com/yeunrlsd/status/2122017520756429270/en"] * 2
+
+
+async def test_fetch_gives_up_on_the_translation_after_a_few_tries(monkeypatch):
+    monkeypatch.setattr(tweetcard, "TRANSLATE_RETRY_DELAY", 0)
+    api = FakeApi(JAPANESE)
+    assert await tweetcard.fetch(api, MATCH, "en") == JAPANESE  # the card shows the original instead
+    assert len(api.urls) == tweetcard.TRANSLATE_TRIES
+
+
+async def test_fetch_asks_once_without_a_language_or_when_there_is_nothing_to_translate():
+    api = FakeApi(JAPANESE)
+    assert await tweetcard.fetch(api, MATCH) == JAPANESE
+    assert await tweetcard.fetch(api, MATCH, "ja") == JAPANESE
+    assert len(api.urls) == 2
+
+
 def test_card_text_escapes_markdown():
     tweet = tweetcard.Tweet("a_b", "A [b]", "*bold* claim", "", "https://x.com/a_b/status/1", ())
     assert tweetcard.card_text(tweet) == "**[A \\[b\\] (@a_b)](https://x.com/a_b)**\n\\*bold\\* claim"

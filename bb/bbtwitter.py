@@ -13,6 +13,10 @@ x.com, as they would on fxtwitter.com.
 FxTwitter sometimes answers a post that exists with its "This post is unavailable :(" page (seen 2026-11 on
 NSFW posts, about one fetch in five). Discord keeps whatever preview it gets first, so that page is asked for
 again, and if it sticks BB answers 502: Discord shows no preview and BB moves on to the next fixer.
+
+A translated link's post data comes back untranslated about one time in four (seen 2026-12, each fetch on its
+own), and Discord would keep that untranslated preview for good. So that is asked for again too; if it sticks,
+the untranslated post is passed on, since some posts have nothing FxTwitter can translate.
 """
 
 from __future__ import annotations
@@ -26,6 +30,8 @@ from pathlib import Path
 import aiohttp
 from aiohttp import web
 
+from bb.links import sites
+
 log = logging.getLogger(__name__)
 
 DOMAIN = "bbtwitter.snek.page"
@@ -36,7 +42,7 @@ PORT = 8091
 ICON_PATH = "/icon.png"
 ICON_FILE = Path(__file__).parent / "assets" / "bbtwitter.png"
 TIMEOUT = aiohttp.ClientTimeout(total=10)
-TRIES = 3
+TRIES = 4
 RETRY_DELAY = 0.5
 
 # What Discord may ask for: a tweet page (with /photo/N, /video/N or a language after it), the oEmbed
@@ -54,11 +60,47 @@ _SITE_NAME = re.compile(r'(<meta property="og:site_name" content=")[^"]*(")')
 _ICONS = re.compile(r"<link href='[^']*' rel='icon'[^>]*>")
 _ICON_LINK = f"<link href='{BASE}{ICON_PATH}' rel='icon' sizes='128x128' type='image/png'>"
 _UNAVAILABLE = '<meta property="og:description" content="This post is unavailable :("/>'
+# The post id in FxTwitter's API links is a "snowcode": the inside of a small JSON object, each character
+# written as its two-digit place in this alphabet. Its "l" is the language a translated link asks for.
+_SNOWCODE_CHARS = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789{}[]":,.-_'
+_API_STATUS = re.compile(r"/api/v1/statuses/(\d+)")
+# How a translated post's text starts; the words after it are in the target language.
+_TRANSLATED = "<b>📑"
 
 
 def unavailable(content_type: str, body: str) -> bool:
     """Whether FxTwitter answered with its "This post is unavailable" page instead of the post."""
     return content_type.startswith("text/html") and _UNAVAILABLE in body
+
+
+def asked_language(path: str) -> str | None:
+    """The language a translated link's post data was asked in ("en"), or None."""
+    found = _API_STATUS.fullmatch(path)
+    code = found[1] if found else ""
+    if not code or len(code) % 2:
+        return None
+    try:
+        inside = "".join(_SNOWCODE_CHARS[int(code[i : i + 2])] for i in range(0, len(code), 2))
+        data = json.loads(f"{{{inside}}}")
+    except (IndexError, ValueError):
+        return None
+    lang = data.get("l") if isinstance(data, dict) else None
+    return lang if isinstance(lang, str) else None
+
+
+def untranslated(path: str, content_type: str, body: str) -> bool:
+    """Whether FxTwitter left out the translation a translated link asked for, on a post that has one."""
+    lang = asked_language(path)
+    if lang is None or "json" not in content_type:
+        return False
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return False
+    if not isinstance(data, dict) or not sites.other_language(data.get("language"), lang):
+        return False
+    content = data.get("content")
+    return isinstance(content, str) and not content.startswith(_TRANSLATED)
 
 
 def rebrand_page(html: str) -> str:
@@ -129,14 +171,20 @@ class Server:
             except (aiohttp.ClientError, TimeoutError) as exc:
                 log.warning("BBTwitter: %s failed upstream: %r", path, exc)
                 raise web.HTTPBadGateway() from exc
-            if not unavailable(content_type, body):
+            if unavailable(content_type, body):
+                problem = "called it unavailable"
+            elif untranslated(path, content_type, body):
+                problem = "left out the translation"
+            else:
                 break
-            log.info("BBTwitter: FxTwitter called %s unavailable (try %d of %d)", path, attempt, TRIES)
+            log.info("BBTwitter: FxTwitter %s for %s (try %d of %d)", problem, path, attempt, TRIES)
             if attempt < TRIES:
                 await asyncio.sleep(RETRY_DELAY)
         else:
-            log.warning("BBTwitter: FxTwitter kept calling %s unavailable, answering 502", path)
-            raise web.HTTPBadGateway()
+            if unavailable(content_type, body):
+                log.warning("BBTwitter: FxTwitter kept calling %s unavailable, answering 502", path)
+                raise web.HTTPBadGateway()
+            log.warning("BBTwitter: FxTwitter kept leaving out the translation for %s, passing it on", path)
         if location and 300 <= status < 400:
             return web.Response(status=status, headers={"Location": location})
         try:

@@ -766,7 +766,7 @@ def test_split_media():
 
 async def test_gif_only_tweet_gets_one_preview_per_gif(h, db):
     h.tweet_info = {"lang": "en", "text": "gifs", "media": {"all": [{"type": "gif"}] * 3}}
-    h.embed_script = [[text_embed().to_dict()]]
+    h.embed_script = [[image_embed().to_dict()]]
     await h.cog.process(message("https://x.com/a/status/1"))
     (content, _), = h.sent
     assert "(https://fxtwitter.com/twitter:1/video/1)" in content
@@ -781,7 +781,7 @@ MIXED = {"lang": "en", "text": "art and animation", "media": {"all": [{"type": "
 
 async def test_mixed_media_tweet_gets_one_preview_per_item(h, db):
     h.tweet_info = MIXED
-    h.embed_script = [[text_embed().to_dict()]]
+    h.embed_script = [[image_embed().to_dict()]]
     await h.cog.process(message("https://x.com/a/status/1"))
     (content, _), = h.sent
     assert "[FxTwitter](https://fxtwitter.com/twitter:1/photo/1)" in content  # the card, with the text
@@ -792,11 +792,48 @@ async def test_mixed_media_tweet_gets_one_preview_per_item(h, db):
 
 async def test_mixed_media_survives_a_fixer_switch(h, db):
     h.tweet_info = MIXED
-    h.embed_script = [[], [text_embed().to_dict()]]
+    h.embed_script = [[], [image_embed().to_dict()]]
     await h.cog.process(message("https://x.com/a/status/1"))
     content = h.sends[1]["content"]
     assert "(https://vxtwitter.com/twitter:1/photo/1)" in content
     assert "(https://d.vxtwitter.com/twitter:1/video/2)" in content
+
+
+GIF = {"lang": "es", "text": "Que el creador las refine por favor", "media": {"all": [{"type": "gif"}]}}
+
+
+async def test_media_tweet_with_a_text_only_preview_goes_to_the_next_fixer(h, db, caplog):
+    # FxTwitter's preview of a GIF tweet sometimes comes without the GIF (2026-12-07, fixupx too).
+    caplog.set_level(logging.INFO, logger="bb.fix")
+    h.tweet_info = GIF
+    h.embed_script = [[text_embed().to_dict()], [image_embed().to_dict()]]
+    await h.cog.process(message("https://x.com/a/status/1"))
+    (row,) = await db.get_reposts_for_origin(500)
+    assert (row.status, row.fixer_id) == ("ok", "vxtwitter")
+    line = "FxTwitter showed a preview for twitter:1 without its media: 't' text only, next: vxTwitter"
+    assert line in caplog.text
+
+
+async def test_text_tweet_with_a_text_only_preview_is_fine(h, db):
+    h.tweet_info = {"lang": "en", "text": "just words", "media": None}
+    h.embed_script = [[text_embed().to_dict()]]
+    await h.cog.process(message("https://x.com/a/status/1"))
+    (row,) = await db.get_reposts_for_origin(500)
+    assert (row.status, row.fixer_id) == ("ok", "fxtwitter")
+
+
+async def test_text_only_preview_is_fine_when_fxtwitter_said_nothing(h, db):
+    h.tweet_info = None  # no answer from the API: BB can't know the tweet has media
+    h.embed_script = [[text_embed().to_dict()]]
+    await h.cog.process(message("https://x.com/a/status/1"))
+    (row,) = await db.get_reposts_for_origin(500)
+    assert (row.status, row.fixer_id) == ("ok", "fxtwitter")
+
+
+def test_shows_media():
+    assert lf.shows_media([text_embed().to_dict(), image_embed().to_dict()])
+    assert not lf.shows_media([text_embed().to_dict()]) and not lf.shows_media([])
+    assert lf.has_media(GIF) and not lf.has_media({"media": {"all": []}}) and not lf.has_media(None)
 
 
 async def test_down_fixers_go_last(h, db):

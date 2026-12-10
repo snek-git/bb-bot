@@ -174,9 +174,6 @@ def settle_quip(current: str | None, *, is_rerun: bool, outcome: Literal["upload
 # tweets and Pixiv the post usually *is* the source. (The right-click "Find source" works everywhere.)
 FIND_SOURCE_SITES = frozenset({"reddit", "bluesky", "instagram"})
 
-# Twitter's language codes for tweets with no real text (media only, emoji, hashtags, ...).
-NO_TEXT_LANGS = frozenset({"zxx", "und", "qme", "qam", "qct", "qht", "qst"})
-
 
 def split_media(tweet: dict[str, Any] | None) -> tuple[str, ...]:
     """The tweet's media kinds when it has a video or GIF next to anything else, else (). Those need one
@@ -204,9 +201,7 @@ MIN_LATIN_LETTERS = 20
 
 def offer_translation(lang: str | None, target: str, text: str | None = None) -> bool:
     """Translate is only offered for text in another language than the server's translation language."""
-    if not lang or lang.lower() in NO_TEXT_LANGS:
-        return False
-    if lang.lower().split("-")[0] == target.lower().split("-")[0]:
+    if not sites.other_language(lang, target):
         return False
     if text is None:
         return True
@@ -318,6 +313,8 @@ class LiveRepost:
     view: Any = None
     media: tuple[str, ...] = ()  # a split tweet's media kinds: one preview per item
     card: bool = False  # BB's own card (Instagram, many-picture tweets): settled when sent
+    # The post has media, so a text-only preview failed (FxTwitter sometimes drops a GIF, 2026-12).
+    wants_media: bool = False
 
 
 # Attachments are rebuilt for every send attempt: discord.py closes a File once a send ends, even a
@@ -342,18 +339,32 @@ def _embed_dicts(message: Any) -> list[dict[str, Any]]:
     return [embed.to_dict() for embed in getattr(message, "embeds", None) or []]
 
 
+def _preview(embed: dict[str, Any]) -> tuple[str | None, list[str]]:
+    """(title, media kinds) of one preview."""
+    if embed.get("type") == "components":
+        return _component_preview(embed.get("components") or [])
+    title = embed.get("title") or (embed.get("author") or {}).get("name")
+    return title, [kind for kind in ("video", "image", "thumbnail") if embed.get(kind)]
+
+
 def describe(embeds: Iterable[dict[str, Any]]) -> str:
     """What a preview shows, for the logs: "'pwt (@Feli_NFN)' with image" or "... text only"."""
     parts = []
     for embed in embeds:
-        if embed.get("type") == "components":
-            title, media = _component_preview(embed.get("components") or [])
-        else:
-            title = embed.get("title") or (embed.get("author") or {}).get("name")
-            media = [kind for kind in ("video", "image", "thumbnail") if embed.get(kind)]
+        title, media = _preview(embed)
         title = title or embed.get("url") or "?"
         parts.append(f"{title[:60]!r} with {media[0]}" if media else f"{title[:60]!r} text only")
     return "; ".join(parts) or "nothing"
+
+
+def shows_media(embeds: Iterable[dict[str, Any]]) -> bool:
+    """Whether any of the previews shows a picture, GIF or video."""
+    return any(_preview(embed)[1] for embed in embeds)
+
+
+def has_media(tweet: dict[str, Any] | None) -> bool:
+    """Whether the tweet, as FxTwitter's API describes it, has pictures, GIFs or videos of its own."""
+    return bool(tweet and ((tweet.get("media") or {}).get("all")))
 
 
 def _component_preview(components: list[dict[str, Any]]) -> tuple[str | None, list[str]]:
@@ -937,7 +948,7 @@ class LinkFix(commands.Cog):
         await self.bot.db.insert_repost(row)
         repost = LiveRepost(
             row=row, match=m, chain=fixers, sent=sent, is_rerun=is_rerun, max_bytes=guild.filesize_limit,
-            origin=message, settings=settings, view=view, media=media,
+            origin=message, settings=settings, view=view, media=media, wants_media=has_media(tweet),
         )
         if message.id in self._deleted_origins:
             await self._drop(repost)
@@ -1054,12 +1065,16 @@ class LinkFix(commands.Cog):
             if embeds and row.origin_message_id in self._deleted_origins:
                 await self._drop(repost)
                 return "gone"
+            following = repost.chain[index + 1].name if index + 1 < len(repost.chain) else "uploading it"
+            if embeds and repost.wants_media and not shows_media(embeds):
+                trail(origin, "%s showed a preview for %s without its media: %s, next: %s",
+                      fixer.name, m.canonical_key, describe(embeds), following)
+                continue
             if embeds:
                 trail(origin, "%s showed a preview for %s: %s", fixer.name, m.canonical_key, describe(embeds))
                 row.status = "ok"
                 await db.update_repost(row.repost_id, status="ok")
                 return "ok"
-            following = repost.chain[index + 1].name if index + 1 < len(repost.chain) else "uploading it"
             trail(origin, "no preview from %s for %s within %.0fs, next: %s",
                   fixer.name, m.canonical_key, self.embed_timeout, following)
         if row.origin_message_id in self._deleted_origins:
