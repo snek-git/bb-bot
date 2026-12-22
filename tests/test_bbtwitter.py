@@ -120,13 +120,24 @@ async def test_relays_the_page_rebranded_and_passes_the_bots_user_agent(bbx):
     assert upstream.asked[0][1]["User-Agent"] == "Discordbot/2.0"
 
 
+async def test_relays_every_link_bb_posts(bbx):
+    upstream, client = bbx
+    m = sites.match("https://x.com/a/status/1")
+    fixer = sites.get_fixer("bbtwitter")
+    for media in ((), ("photo", "video"), ("video", "photo")):
+        for lang in (None, "en", "zh-cn"):
+            path = sites.media_links(m, fixer, media, lang)[0][1].removeprefix(bbtwitter.BASE)
+            upstream.table[path] = (200, "text/html", PAGE, None)
+            assert (await client.get(path)).status == 200, path
+
+
 async def test_notes_when_discord_asks_for_a_tweets_page(bbx):
     _, client = bbx
     discord = {"User-Agent": "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"}
     await client.get("/a/status/1", headers={"User-Agent": "Firefox"})  # a person clicking the link
     await client.get("/api/v1/statuses/2", headers=discord)  # the post data, not the page
     assert client.bb.asked_at("1") is None and client.bb.asked_at("2") is None
-    for path in ("/a/status/1", "/i/web/status/3", "/a/status/4/photo/1"):
+    for path in ("/a/status/1", "/i/web/status/3", "/a/status/4/photo/1/en"):
         await client.get(path, headers=discord)
     assert all(client.bb.asked_at(tweet_id) for tweet_id in ("1", "3", "4"))
 

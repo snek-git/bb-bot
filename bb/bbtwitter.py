@@ -50,10 +50,10 @@ TIMEOUT = aiohttp.ClientTimeout(total=10)
 TRIES = 4
 RETRY_DELAY = 0.5
 
-# What Discord may ask for: a tweet page (with /photo/N, /video/N or a language after it), the oEmbed
-# file, the activity object and the Mastodon API status. Anything else is a 404.
+# What Discord may ask for: a tweet page (with /photo/N or /video/N, a language, or both after it), the
+# oEmbed file, the activity object and the Mastodon API status. Anything else is a 404.
 _PASSED = re.compile(
-    r"/(?:[A-Za-z0-9_]{1,15}|i(?:/web)?)/status(?:es)?/\d{1,20}(?:/[A-Za-z0-9_-]{1,10}){0,2}"
+    r"/(?:[A-Za-z0-9_]{1,15}|i(?:/web)?)/status(?:es)?/\d{1,20}(?:/[A-Za-z0-9_-]{1,10}){0,3}"
     r"|/owoembed"
     r"|/users/[A-Za-z0-9_]{1,15}/statuses/\d{1,80}"
     r"|/api/v1/statuses/\d{1,80}"
