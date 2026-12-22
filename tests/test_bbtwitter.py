@@ -105,6 +105,7 @@ async def bbx(monkeypatch):
     async with TestClient(TestServer(web.Application())) as plain:  # just for its session
         server = bbtwitter.Server(plain.session)
         async with TestClient(TestServer(server.app)) as client:
+            client.bb = server
             yield upstream, client
     await up.close()
 
@@ -117,6 +118,17 @@ async def test_relays_the_page_rebranded_and_passes_the_bots_user_agent(bbx):
     assert resp.status == 200 and resp.content_type == "text/html"
     assert 'content="BBTwitter"' in await resp.text()
     assert upstream.asked[0][1]["User-Agent"] == "Discordbot/2.0"
+
+
+async def test_notes_when_discord_asks_for_a_tweets_page(bbx):
+    _, client = bbx
+    discord = {"User-Agent": "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"}
+    await client.get("/a/status/1", headers={"User-Agent": "Firefox"})  # a person clicking the link
+    await client.get("/api/v1/statuses/2", headers=discord)  # the post data, not the page
+    assert client.bb.asked_at("1") is None and client.bb.asked_at("2") is None
+    for path in ("/a/status/1", "/i/web/status/3", "/a/status/4/photo/1"):
+        await client.get(path, headers=discord)
+    assert all(client.bb.asked_at(tweet_id) for tweet_id in ("1", "3", "4"))
 
 
 async def test_browsers_get_fxtwitters_redirect_to_x(bbx):

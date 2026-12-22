@@ -17,6 +17,9 @@ again, and if it sticks BB answers 502: Discord shows no preview and BB moves on
 A translated link's post data comes back untranslated about one time in four (seen 2026-12, each fetch on its
 own), and Discord would keep that untranslated preview for good. So that is asked for again too; if it sticks,
 the untranslated post is passed on, since some posts have nothing FxTwitter can translate.
+
+BB also notes when Discord asks for a tweet's page. Discord's previews sometimes run late (seen 2026-12, for
+minutes at a time), and a page nobody asked for yet says nothing about the fixer: linkfix keeps waiting then.
 """
 
 from __future__ import annotations
@@ -25,12 +28,14 @@ import asyncio
 import json
 import logging
 import re
+from collections import OrderedDict
 from pathlib import Path
 
 import aiohttp
 from aiohttp import web
 
 from bb.links import sites
+from bb.timeutil import now
 
 log = logging.getLogger(__name__)
 
@@ -53,6 +58,8 @@ _PASSED = re.compile(
     r"|/users/[A-Za-z0-9_]{1,15}/statuses/\d{1,80}"
     r"|/api/v1/statuses/\d{1,80}"
 )
+# A tweet's preview page, the first thing Discord asks for.
+_PAGE = re.compile(r"/[^/]+(?:/web)?/status(?:es)?/(\d+)(?:/.*)?")
 # Request headers worth passing on: FxTwitter answers bots (Discordbot) with the preview page and
 # browsers with a redirect to x.com.
 _FORWARDED = ("User-Agent", "Accept", "Accept-Language")
@@ -139,6 +146,20 @@ class Server:
         self.app.router.add_get(ICON_PATH, self.icon)
         self.app.router.add_get("/{path:.*}", self.relay)
         self.runner: web.AppRunner | None = None
+        self._asked: OrderedDict[str, float] = OrderedDict()  # tweet id -> when Discord last asked for it
+
+    def asked_at(self, tweet_id: str) -> float | None:
+        """When Discord last asked for this tweet's page, or None if it hasn't (lately)."""
+        return self._asked.get(tweet_id)
+
+    def _note_asked(self, request: web.Request) -> None:
+        page = _PAGE.fullmatch(request.path)
+        if page is None or "Discordbot" not in request.headers.get("User-Agent", ""):
+            return
+        self._asked[page[1]] = now()
+        self._asked.move_to_end(page[1])
+        while len(self._asked) > 256:
+            self._asked.popitem(last=False)
 
     async def start(self) -> None:
         self.runner = web.AppRunner(self.app, access_log=None)
@@ -163,6 +184,7 @@ class Server:
         path = request.path
         if not _PASSED.fullmatch(path):
             raise web.HTTPNotFound()
+        self._note_asked(request)
         headers = {name: request.headers[name] for name in _FORWARDED if name in request.headers}
         url = f"{UPSTREAM}{path}" + (f"?{request.query_string}" if request.query_string else "")
         for attempt in range(1, TRIES + 1):

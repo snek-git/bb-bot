@@ -118,7 +118,8 @@ container, and waits until BB is back on Discord. `BB_HOST` / `BB_DEST` change t
 **BBTwitter:** tweet links go out as `bbtwitter.snek.page`, which is BB herself (`bb/bbtwitter.py`, port 8091 on
 the host's loopback) passing FxTwitter's previews along under her name and icon. nginx serves the address; its
 site is `scripts/nginx-bbtwitter.conf`, with HTTPS from certbot. If it's ever down, the health check notices
-and tweets fall back to FxTwitter.
+and tweets fall back to FxTwitter. BB also sees there whether Discord has asked for a tweet's preview yet: if
+Discord is running late, she leaves her repost up and waits (up to 90 seconds) before trying the next fixer.
 
 **Logs:** besides `docker compose logs`, BB writes `/app/data/logs/bb.log` in the `bb-data` volume (10
 files of 5 MB), so the logs survive a deploy. Every step of a link fix logs a line starting with

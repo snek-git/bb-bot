@@ -534,6 +534,81 @@ async def test_next_fixer_when_no_preview(h, db):
     assert h.original == [(500, "suppress")]
 
 
+BBX = Fixer("bbtwitter", "BBTwitter", "bbtwitter.snek.page")
+
+
+@pytest.fixture
+def late(h, links, monkeypatch):
+    """BBTwitter first in the chain, on a clock that only moves while BB waits. asks_at: when Discord asks for
+    the page, shows_at: when the preview lands, both in seconds after the start (None = never)."""
+    links["https://x.com/a/status/1"] = replace(tweet(1), parts={"id": "1"})
+    monkeypatch.setattr(sites, "chain", lambda site_id, down=(): [BBX, FX])
+    start = datetime.now(UTC).timestamp()
+    state = SimpleNamespace(t=0.0, asks_at=None, shows_at=None, on_wait=None)
+    monkeypatch.setattr(lf, "now", lambda: start + state.t)
+
+    def asked_at(tweet_id):
+        assert tweet_id == "1"
+        return start + state.asks_at if state.asks_at is not None and state.t >= state.asks_at else None
+
+    async def wait(message_id, seconds=None):
+        state.t += h.cog.embed_timeout if seconds is None else seconds
+        if state.on_wait:
+            await state.on_wait(message_id)
+        shown = state.shows_at is not None and state.t >= state.shows_at
+        return [text_embed().to_dict()] if shown else []
+
+    h.bot.bbtwitter = SimpleNamespace(asked_at=asked_at)
+    h.cog._wait_for_embeds = wait
+    return state
+
+
+async def test_waits_while_discord_has_not_asked_for_the_page(h, db, late):
+    late.asks_at, late.shows_at = 45, 47  # Discord's previews are running late (2026-12-22)
+    await h.cog.process(message("https://x.com/a/status/1"))
+    (row,) = await db.get_reposts_for_origin(500)
+    assert (row.status, row.fixer_id) == ("ok", "bbtwitter")
+    assert len(h.sends) == 1 and h.deleted == []  # one message, never swapped
+
+
+async def test_the_preview_gets_its_usual_time_once_discord_asked(h, db, late):
+    late.asks_at, late.shows_at = 5, 9  # past the 6s, but Discord only just came
+    await h.cog.process(message("https://x.com/a/status/1"))
+    assert len(h.sends) == 1 and (await db.get_reposts_for_origin(500))[0].status == "ok"
+
+
+async def test_moves_on_when_discord_asked_and_showed_nothing(h, db, late):
+    late.asks_at, late.shows_at = 1, 8  # the page didn't work: the next fixer's turn, without a long wait
+    await h.cog.process(message("https://x.com/a/status/1"))
+    (row,) = await db.get_reposts_for_origin(500)
+    assert (row.status, row.fixer_id) == ("ok", "fxtwitter")
+    assert late.t < 20
+
+
+async def test_stops_waiting_when_discord_never_asks(h, db, late):
+    late.shows_at = 91  # e.g. Discord can't reach BB's address at all
+    await h.cog.process(message("https://x.com/a/status/1"))
+    (row,) = await db.get_reposts_for_origin(500)
+    assert (row.status, row.fixer_id) == ("ok", "fxtwitter")
+    assert late.t >= h.cog.discord_late_timeout
+
+
+async def test_deleting_the_repost_or_the_original_ends_the_wait(h, db, late):
+    async def repost_deleted(message_id):
+        await db.delete_repost(message_id)
+
+    late.on_wait = repost_deleted
+    await h.cog.process(message("https://x.com/a/status/1"))
+    assert len(h.sends) == 1 and late.t < 10
+
+    async def original_deleted(message_id):
+        h.cog.mark_origin_deleted(501)
+
+    late.t, late.on_wait = 0.0, original_deleted
+    await h.cog.process(message("https://x.com/a/status/1", mid=501))
+    assert len(h.sends) == 2 and h.deleted == [h.sends[1]["id"]] and late.t < 10
+
+
 async def test_every_step_leaves_a_trail(h, db, caplog):
     caplog.set_level(logging.INFO, logger="bb.fix")
     h.embed_script = [[], [text_embed().to_dict()]]

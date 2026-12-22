@@ -24,7 +24,7 @@ import aiohttp
 import discord
 from discord.ext import commands
 
-from bb import ehentai, instagram, nhentai, render, rerun, strings, tweetcard, upload, views
+from bb import bbtwitter, ehentai, instagram, nhentai, render, rerun, strings, tweetcard, upload, views
 from bb.cards import Cover
 from bb.db import PostRow, RepostRow
 from bb.fixlog import trail
@@ -44,6 +44,10 @@ MAX_LINKS = 4  # fixed links per message
 FRESH_FOR = 15 * 60
 MAX_SCANNED = 10  # URLs looked at per message (bounds short-link expansion)
 EMBED_TIMEOUT = 6.0
+# When Discord runs late it hasn't even asked for BBTwitter's page yet, and a new message only starts its wait
+# over. BB then leaves the repost up this long. The slowest late preview in the logs took 83s (2026-12-11).
+DISCORD_LATE_TIMEOUT = 90.0
+LATE_CHECK_EVERY = 1.0  # how often BB looks whether Discord has asked, or someone deleted the repost
 # A fixer link the poster sent themselves can preview slowly (fixvx redirects to vxtwitter): give it
 # longer before deciding it's dead. 15s is a guess; retractions log the real delays.
 RESCUE_TIMEOUT = 15.0
@@ -315,6 +319,7 @@ class LiveRepost:
     card: bool = False  # BB's own card (Instagram, many-picture tweets): settled when sent
     # The post has media, so a text-only preview failed (FxTwitter sometimes drops a GIF, 2026-12).
     wants_media: bool = False
+    posted_at: float = 0.0  # just before the current message went out
 
 
 # Attachments are rebuilt for every send attempt: discord.py closes a File once a send ends, even a
@@ -428,6 +433,8 @@ class LinkFix(commands.Cog):
     def __init__(self, bot: BBBot) -> None:
         self.bot = bot
         self.embed_timeout = EMBED_TIMEOUT
+        self.discord_late_timeout = DISCORD_LATE_TIMEOUT
+        self.late_check_every = LATE_CHECK_EVERY
         self.rescue_timeout = RESCUE_TIMEOUT
         self._rare_lock = asyncio.Lock()
         self.resuppress_delay = RESUPPRESS_DELAY
@@ -920,6 +927,7 @@ class LinkFix(commands.Cog):
             has_image=await self._predict_image(m),
             translatable=m.site.id == "twitter" and translate_offered(tweet, settings.translate_lang),
         )
+        posted_at = now()
         try:
             sent = await self._send_message(message, settings, content, view)
         except discord.HTTPException as exc:
@@ -949,6 +957,7 @@ class LinkFix(commands.Cog):
         repost = LiveRepost(
             row=row, match=m, chain=fixers, sent=sent, is_rerun=is_rerun, max_bytes=guild.filesize_limit,
             origin=message, settings=settings, view=view, media=media, wants_media=has_media(tweet),
+            posted_at=posted_at,
         )
         if message.id in self._deleted_origins:
             await self._drop(repost)
@@ -1062,7 +1071,9 @@ class LinkFix(commands.Cog):
                 embeds = _embed_dicts(edited)
             if not embeds:
                 embeds = await self._wait_for_embeds(row.repost_id)
-            if embeds and row.origin_message_id in self._deleted_origins:
+            if not embeds and fixer.domain == bbtwitter.DOMAIN:
+                embeds = await self._wait_for_late_discord(repost)
+            if row.origin_message_id in self._deleted_origins:
                 await self._drop(repost)
                 return "gone"
             following = repost.chain[index + 1].name if index + 1 < len(repost.chain) else "uploading it"
@@ -1076,11 +1087,39 @@ class LinkFix(commands.Cog):
                 await db.update_repost(row.repost_id, status="ok")
                 return "ok"
             trail(origin, "no preview from %s for %s within %.0fs, next: %s",
-                  fixer.name, m.canonical_key, self.embed_timeout, following)
+                  fixer.name, m.canonical_key, max(self.embed_timeout, now() - repost.posted_at), following)
         if row.origin_message_id in self._deleted_origins:
             await self._drop(repost)
             return "gone"
         return await self._upload_fallback(repost)
+
+    async def _wait_for_late_discord(self, repost: LiveRepost) -> list[dict[str, Any]]:
+        """BBTwitter's page is BB's own, so she knows whether Discord has asked for it. Until it does, the
+        missing preview is Discord's delay and not the fixer's fault: keep the repost up and wait. Once it
+        has asked, the preview gets the usual time from then on."""
+        server = self.bot.bbtwitter
+        if server is None:
+            return []
+        row = repost.row
+        noted = False
+        while row.origin_message_id not in self._deleted_origins:
+            asked = server.asked_at(repost.match.parts["id"])
+            late = asked is None or asked < repost.posted_at
+            deadline = repost.posted_at + self.discord_late_timeout if late else asked + self.embed_timeout
+            left = deadline - now()
+            if left <= 0:
+                return []
+            if late and not noted:
+                trail(repost.origin or row.origin_message_id,
+                      "Discord hasn't asked for the preview of %s yet: waiting up to %.0fs",
+                      repost.match.canonical_key, self.discord_late_timeout)
+                noted = True
+            embeds = await self._wait_for_embeds(row.repost_id, seconds=min(left, self.late_check_every))
+            if embeds:
+                return embeds
+            if await self.bot.db.get_repost(row.repost_id) is None:
+                raise RepostGone
+        return []
 
     async def _tweet_info(self, m: LinkMatch) -> dict[str, Any] | None:
         """The tweet as FxTwitter's API describes it (for its language), fetched before sending so nothing
@@ -1355,6 +1394,7 @@ class LinkFix(commands.Cog):
         if repost.origin is None or repost.settings is None:
             return await self._edit(repost, **_changes(content, view, make_files))
         old = copy_row(row)  # the message to delete afterwards
+        repost.posted_at = now()
         try:
             sent = await self._send_message(
                 repost.origin, repost.settings, content, view or repost.view,
